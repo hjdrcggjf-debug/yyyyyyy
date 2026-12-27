@@ -1,0 +1,939 @@
+#!/usr/bin/env node
+// index.mjs — Strong Report Engine v5 (No-Login, Full Single File)
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import fetch from "node-fetch";
+import { HttpsProxyAgent } from "https-proxy-agent";
+import { SocksProxyAgent } from "socks-proxy-agent";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.join(__dirname, "data");
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR);
+
+const F_SESSIONS = path.join(DATA_DIR, "sessions.json");
+const F_PROXIES  = path.join(DATA_DIR, "proxies.json");
+const F_ACCOUNTS = path.join(DATA_DIR, "accounts.json");
+const PORT = process.env.PORT || 3000;
+
+function loadJSON(f, def) { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return def; } }
+function saveJSON(f, data) { fs.writeFileSync(f, JSON.stringify(data, null, 2)); }
+
+let sessions = loadJSON(F_SESSIONS, []);
+let proxies  = loadJSON(F_PROXIES, []);
+let accounts = loadJSON(F_ACCOUNTS, []);
+
+const clients = new Set();
+function emit(type, data = {}) {
+    const msg = `data: ${JSON.stringify({ type, ...data })}\n\n`;
+    for (const res of clients) { try { res.write(msg); } catch {} }
+}
+
+function json(res, code, data) {
+    res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(data));
+}
+function readJson(req) {
+    return new Promise((resolve, reject) => {
+        let data = "";
+        req.on("data", c => data += c);
+        req.on("end", () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(e); } });
+        req.on("error", reject);
+    });
+}
+
+function randHex(n) { return crypto.randomBytes(n).toString("hex"); }
+function randPick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+function randInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+
+const UA_POOL = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+];
+const RES_POOL = ["1920x1080", "1366x768", "1440x900", "1536x864", "2560x1440"];
+const LANG_POOL = ["en-US", "en-GB", "en-CA", "en-AU"];
+
+function makeFingerprint() {
+    const ua = randPick(UA_POOL);
+    const chromeVer = (ua.match(/Chrome\/(\d+)/) || [])[1] || "120";
+    return {
+        userAgent: ua,
+        secChUa: `"Not_A Brand";v="8", "Chromium";v="${chromeVer}", "Google Chrome";v="${chromeVer}"`,
+        secChUaPlatform: ua.includes("Windows") ? '"Windows"' : (ua.includes("Mac") ? '"macOS"' : '"Linux"'),
+        language: randPick(LANG_POOL),
+        screen: randPick(RES_POOL),
+        deviceId: randHex(19),
+        installId: randHex(16),
+        ttwid: crypto.randomBytes(48).toString("base64url"),
+        msToken: crypto.randomBytes(96).toString("base64url"),
+        timestamp: Date.now(),
+    };
+}
+
+function genPassword() {
+    const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const lower = "abcdefghijklmnopqrstuvwxyz";
+    const digits = "0123456789";
+    const sym = "!@#$%^&*";
+    const all = upper + lower + digits + sym;
+    let pw = "";
+    pw += upper[Math.floor(Math.random() * upper.length)];
+    pw += lower[Math.floor(Math.random() * lower.length)];
+    pw += digits[Math.floor(Math.random() * digits.length)];
+    pw += sym[Math.floor(Math.random() * sym.length)];
+    for (let i = 0; i < 12; i++) pw += all[Math.floor(Math.random() * all.length)];
+    return pw.split("").sort(() => Math.random() - 0.5).join("");
+}
+function genUsername() {
+    const adj = ["cool", "fast", "wild", "dark", "lucky", "sharp", "blue", "neon", "swift", "iron", "silver", "golden"];
+    const noun = ["fox", "wolf", "hawk", "tiger", "panda", "shark", "eagle", "lynx", "viper", "ghost", "storm", "flame"];
+    return `${randPick(adj)}${randPick(noun)}${randInt(1000, 9999)}`;
+}
+
+function agentFor(url) {
+    if (!url) return undefined;
+    if (url.startsWith("socks")) return new SocksProxyAgent(url);
+    return new HttpsProxyAgent(url);
+}
+let proxyRR = 0;
+function getHealthyProxy() {
+    const alive = proxies.filter(p => !p.disabled && p.ok > 0);
+    if (!alive.length) return null;
+    return alive[proxyRR++ % alive.length];
+}
+function markProxy(url, success) {
+    const p = proxies.find(x => x.url === url);
+    if (!p) return;
+    if (success) { p.ok++; p.fail = 0; }
+    else { p.fail++; if (p.fail >= 5) p.disabled = true; }
+    saveJSON(F_PROXIES, proxies);
+}
+
+// ── Temp Mail (mail.tm) ─────────────────────────
+const MAIL_BASE = "https://api.mail.tm";
+async function createTempMailbox(proxyUrl) {
+    const ag = agentFor(proxyUrl);
+    const dRes = await fetch(`${MAIL_BASE}/domains?page=1`, { headers: { "accept": "application/json" }, ...(ag ? { agent: ag } : {}) });
+    const dData = await dRes.json();
+    const domains = (dData["hydra:member"] || []).map(d => d.domain).filter(Boolean);
+    if (!domains.length) throw new Error("no mail domains");
+    const domain = domains[0];
+    const address = `${genUsername()}@${domain}`;
+    const password = genPassword();
+    const cRes = await fetch(`${MAIL_BASE}/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "accept": "application/json" },
+        body: JSON.stringify({ address, password }),
+        ...(ag ? { agent: ag } : {}),
+    });
+    if (!cRes.ok) throw new Error("mail create " + cRes.status);
+    const acc = await cRes.json();
+    const tRes = await fetch(`${MAIL_BASE}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "accept": "application/json" },
+        body: JSON.stringify({ address, password }),
+        ...(ag ? { agent: ag } : {}),
+    });
+    const tData = await tRes.json();
+    if (!tData.token) throw new Error("mail login failed");
+    return { address, password, accountId: acc.id, token: tData.token, domain };
+}
+async function fetchTempMailMessages(mailToken, proxyUrl) {
+    const ag = agentFor(proxyUrl);
+    const res = await fetch(`${MAIL_BASE}/messages?page=1`, { headers: { accept: "application/json", authorization: `Bearer ${mailToken}` }, ...(ag ? { agent: ag } : {}) });
+    const data = await res.json();
+    return data["hydra:member"] || [];
+}
+async function readTempMailMessage(mailToken, msgId, proxyUrl) {
+    const ag = agentFor(proxyUrl);
+    const res = await fetch(`${MAIL_BASE}/messages/${msgId}`, { headers: { accept: "application/json", authorization: `Bearer ${mailToken}` }, ...(ag ? { agent: ag } : {}) });
+    return res.json();
+}
+function extractCodeFromMail(mail) {
+    const m = JSON.stringify(mail).match(/\b\d{6}\b/);
+    return m ? m[0] : null;
+}
+
+// ── TikTok signup ───────────────────────────────
+async function tiktokSignup(email, password, fp, proxyUrl) {
+    const ag = agentFor(proxyUrl);
+    const headers = {
+        "authority": "www.tiktok.com",
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/x-www-form-urlencoded",
+        "origin": "https://www.tiktok.com",
+        "referer": "https://www.tiktok.com/signup/phone-or-email/email",
+        "user-agent": fp.userAgent,
+        "sec-ch-ua": fp.secChUa,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": fp.secChUaPlatform,
+        "accept-language": fp.language + "," + fp.language.split("-")[0] + ";q=0.9",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        "cookie": `ttwid=${fp.ttwid}; msToken=${fp.msToken}`,
+        "x-secsdk-csrf-token": "000100010001",
+    };
+    const body = new URLSearchParams({
+        email, password, agreement: "1",
+        aid: "1988", app_name: "tiktok_web", device_platform: "web_pc",
+        region: "US", language: "en", msToken: fp.msToken,
+        verifyFp: "verify_" + fp.deviceId.slice(0, 16),
+    });
+    const opts = { method: "POST", headers, body: body.toString(), redirect: "manual", ...(ag ? { agent: ag } : {}) };
+    const res = await fetch("https://www.tiktok.com/api/v1/user/register/?aid=1988&app_name=tiktok_web&device_platform=web_pc&region=US", opts);
+    const setCookie = res.headers.raw()["set-cookie"] || [];
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, data, setCookieArray: setCookie };
+}
+async function tiktokVerifyCode(email, code, fp, proxyUrl) {
+    const ag = agentFor(proxyUrl);
+    const headers = {
+        "authority": "www.tiktok.com",
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/x-www-form-urlencoded",
+        "origin": "https://www.tiktok.com",
+        "referer": "https://www.tiktok.com/signup/phone-or-email/email",
+        "user-agent": fp.userAgent,
+        "cookie": `ttwid=${fp.ttwid}; msToken=${fp.msToken}`,
+        "x-secsdk-csrf-token": "000100010001",
+    };
+    const body = new URLSearchParams({
+        email, code, aid: "1988", app_name: "tiktok_web",
+        device_platform: "web_pc", region: "US", msToken: fp.msToken,
+    });
+    const opts = { method: "POST", headers, body: body.toString(), ...(ag ? { agent: ag } : {}) };
+    const res = await fetch("https://www.tiktok.com/api/v1/user/email/verify/?aid=1988&app_name=tiktok_web&device_platform=web_pc&region=US", opts);
+    const setCookie = res.headers.raw()["set-cookie"] || [];
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, data, setCookieArray: setCookie };
+}
+function extractSessionCookies(setCookieArray) {
+    const map = {};
+    for (const c of setCookieArray) {
+        const [pair] = c.split(";");
+        const idx = pair.indexOf("=");
+        if (idx > 0) map[pair.slice(0, idx)] = pair.slice(idx + 1);
+    }
+    return map;
+}
+
+// ── Generator ───────────────────────────────────
+let genState = { running: false, total: 0, done: 0, ok: 0, fail: 0 };
+let genStop = false;
+
+async function generateOne(useProxy) {
+    const proxy = useProxy ? getHealthyProxy() : null;
+    const fp = makeFingerprint();
+    const mailbox = await createTempMailbox(proxy?.url);
+    const password = genPassword();
+
+    const signup = await tiktokSignup(mailbox.address, password, fp, proxy?.url);
+    if (signup.status !== 200 && signup.status !== 201 && signup.status !== 302) {
+        return { ok: false, stage: "signup", status: signup.status };
+    }
+
+    let code = null;
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 3500));
+        try {
+            const msgs = await fetchTempMailMessages(mailbox.token, proxy?.url);
+            for (const m of msgs) {
+                const full = await readTempMailMessage(mailbox.token, m.id, proxy?.url);
+                const found = extractCodeFromMail(full);
+                if (found) { code = found; break; }
+            }
+            if (code) break;
+        } catch {}
+    }
+    if (!code) return { ok: false, stage: "code-timeout" };
+
+    const verify = await tiktokVerifyCode(mailbox.address, code, fp, proxy?.url);
+    const cmap = extractSessionCookies(verify.setCookieArray);
+    const sessionid = cmap.sessionid;
+    if (!sessionid) return { ok: false, stage: "verify", data: verify.data };
+
+    const account = {
+        id: crypto.randomUUID(),
+        email: mailbox.address,
+        emailPassword: mailbox.password,
+        password,
+        sessionid,
+        cookies: cmap,
+        proxy: proxy?.url || null,
+        deviceId: fp.deviceId,
+        ttwid: fp.ttwid,
+        userAgent: fp.userAgent,
+        createdAt: Date.now(),
+        status: "active",
+    };
+    accounts.push(account);
+    saveJSON(F_ACCOUNTS, accounts);
+    return { ok: true, account };
+}
+
+async function runGenerator({ total, concurrency, useProxy }) {
+    genState = { running: true, total, done: 0, ok: 0, fail: 0 };
+    genStop = false;
+    emit("gen", { ...genState });
+    const queue = Array(total).fill(null);
+    const worker = async () => {
+        while (queue.length > 0 && !genStop) {
+            queue.shift();
+            try {
+                const r = await generateOne(useProxy);
+                if (r.ok) {
+                    genState.ok++;
+                    emit("account", { account: r.account });
+                    emit("log", { level: "ok", text: `✓ ${r.account.email} / ${r.account.password}` });
+                } else {
+                    genState.fail++;
+                    emit("log", { level: "warn", text: `✗ فشل ${r.stage}${r.status ? " " + r.status : ""}` });
+                }
+            } catch (e) {
+                genState.fail++;
+                emit("log", { level: "error", text: "خطأ: " + e.message });
+            }
+            genState.done++;
+            emit("gen", { ...genState });
+        }
+    };
+    await Promise.all(Array(concurrency).fill(null).map(() => worker()));
+    genState.running = false;
+    emit("gen", { ...genState, finished: true });
+}
+
+// ── Report engine ───────────────────────────────
+let running = false;
+let stopRequested = false;
+let currentStats = { completed: 0, ok: 0, fail: 0, total: 0, elapsed: 0, startedAt: 0 };
+
+const REASON_ENUM = { harassment: "1001", spam: "1004", adult: "1007", violence: "1009", hate: "1010", misinformation: "1015", self_harm: "1018" };
+
+async function sendReport(targetId, targetType, reasonText, cookieStr, proxyUrl) {
+    const reason = /^\d+$/.test(reasonText) ? reasonText : (REASON_ENUM[reasonText] || REASON_ENUM.harassment);
+    const fp = makeFingerprint();
+    let cookie = cookieStr.trim();
+    if (!cookie.includes("sessionid")) cookie = `sessionid=${cookie}`;
+    const params = new URLSearchParams({
+        item_id: targetId, report_reason: reason, submit_type: "1",
+        aid: "1988", app_name: "tiktok_web", device_platform: "web_pc",
+        region: "US", language: "en", msToken: fp.msToken,
+    });
+    const opts = {
+        method: "POST",
+        headers: {
+            "authority": "www.tiktok.com",
+            "accept": "application/json, text/plain, */*",
+            "content-type": "application/x-www-form-urlencoded",
+            "cookie": cookie,
+            "origin": "https://www.tiktok.com",
+            "referer": "https://www.tiktok.com/",
+            "user-agent": fp.userAgent,
+            "sec-ch-ua": fp.secChUa,
+            "sec-ch-ua-platform": fp.secChUaPlatform,
+            "x-secsdk-csrf-token": "000100010001",
+        },
+        body: params.toString(),
+    };
+    const ag = agentFor(proxyUrl);
+    if (ag) opts.agent = ag;
+    try {
+        const res = await fetch("https://www.tiktok.com/aweme/v1/web/commit/item/report/", opts);
+        const data = await res.json().catch(() => ({}));
+        return { ok: data.status_code === 0, code: data.status_code };
+    } catch (e) { return { ok: false, error: e.message }; }
+}
+
+async function runEngine({ target, targetType, reasonText, total, concurrency, useProxies, turbo }) {
+    running = true; stopRequested = false;
+    currentStats = { completed: 0, ok: 0, fail: 0, total, elapsed: 0, startedAt: Date.now() };
+    const snapshot = [...sessions];
+    emit("log", { level: "info", text: `بدء الهجوم${turbo ? " TURBO" : ""} — ${snapshot.length} حساب × ${total}` });
+    const queue = Array(total).fill(null);
+    let idx = 0, cf = 0;
+    const baseDelay = turbo ? 150 : 900;
+    const jitter = turbo ? 250 : 1200;
+
+    const worker = async () => {
+        while (queue.length > 0 && !stopRequested) {
+            queue.shift();
+            if (cf >= 15) { stopRequested = true; emit("log", { level: "error", text: "15 فشل متتالي — إيقاف" }); return; }
+            const session = snapshot[idx++ % snapshot.length];
+            const proxy = useProxies ? getHealthyProxy() : null;
+            const r = await sendReport(target, targetType, reasonText, session.cookie, proxy?.url);
+            if (r.ok) {
+                currentStats.ok++; cf = 0;
+                if (proxy) markProxy(proxy.url, true);
+                emit("log", { level: "ok", text: `✓ ${session.name}${proxy ? " @" + proxy.url.split("://")[1] : ""}` });
+            } else {
+                currentStats.fail++; cf++;
+                if (proxy) markProxy(proxy.url, false);
+                emit("log", { level: "warn", text: `✗ ${session.name} ${r.code || r.error || ""}` });
+            }
+            currentStats.completed++;
+            currentStats.elapsed = Date.now() - currentStats.startedAt;
+            emit("progress", currentStats);
+            const d = baseDelay + Math.random() * jitter;
+            await new Promise(r => setTimeout(r, d));
+        }
+    };
+    await Promise.all(Array(concurrency).fill(null).map(() => worker()));
+    running = false; emit("done", {});
+    emit("log", { level: "info", text: "انتهى التشغيل" });
+}
+
+// ── Proxy fetcher ───────────────────────────────
+const PROXY_SOURCES = [
+    { url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=yes&anonymity=all", type: "http" },
+    { url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=10000&country=all&ssl=yes&anonymity=all", type: "socks5" },
+    { url: "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt", type: "http" },
+    { url: "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt", type: "socks5" },
+    { url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt", type: "http" },
+    { url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt", type: "socks5" },
+    { url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt", type: "http" },
+    { url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt", type: "socks5" },
+];
+function parseProxies(text, type) {
+    return text.split(/\r?\n/).map(l => l.trim()).filter(l => /^\d+\.\d+\.\d+\.\d+:\d+$/.test(l)).map(l => `${type}://${l}`);
+}
+async function fetchAllProxies() {
+    emit("log", { level: "info", text: "جلب بروكسيات..." });
+    const results = await Promise.allSettled(PROXY_SOURCES.map(async s => {
+        try { const r = await fetch(s.url, { headers: { "user-agent": "Mozilla/5.0" } }); return parseProxies(await r.text(), s.type); }
+        catch { return []; }
+    }));
+    const seen = new Set(proxies.map(p => p.url));
+    let added = 0;
+    for (const r of results) {
+        if (r.status !== "fulfilled") continue;
+        for (const url of r.value) {
+            if (seen.has(url)) continue;
+            seen.add(url);
+            proxies.push({ id: crypto.randomUUID(), url, type: url.split(":")[0], ok: 0, fail: 0, disabled: false, latency: null });
+            added++;
+        }
+    }
+    saveJSON(F_PROXIES, proxies);
+    emit("log", { level: "ok", text: `أضيف ${added} بروكسي` });
+    return { added, total: proxies.length };
+}
+
+let checkState = { running: false, total: 0, done: 0, ok: 0, fail: 0 };
+async function checkProxy(p) {
+    const start = Date.now();
+    try {
+        const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 8000);
+        const res = await fetch("https://api.ipify.org/?format=json", { agent: agentFor(p.url), signal: ctrl.signal });
+        clearTimeout(to);
+        const data = await res.json().catch(() => ({}));
+        return { ok: !!data.ip, latency: Date.now() - start };
+    } catch { return { ok: false, latency: Date.now() - start }; }
+}
+async function checkAll(concurrency = 50) {
+    if (checkState.running) return;
+    const toCheck = proxies.filter(p => !p.disabled);
+    checkState = { running: true, total: toCheck.length, done: 0, ok: 0, fail: 0 };
+    let i = 0;
+    const worker = async () => {
+        while (i < toCheck.length) {
+            const p = toCheck[i++];
+            const r = await checkProxy(p);
+            p.latency = r.latency;
+            if (r.ok) { p.ok++; p.fail = 0; p.disabled = false; checkState.ok++; }
+            else { p.fail++; if (p.fail >= 3) p.disabled = true; checkState.fail++; }
+            checkState.done++;
+            emit("proxycheck", { ...checkState });
+        }
+    };
+    await Promise.all(Array(concurrency).fill(null).map(() => worker()));
+    checkState.running = false;
+    saveJSON(F_PROXIES, proxies);
+    emit("proxycheck", { ...checkState, finished: true });
+    emit("log", { level: "ok", text: `فحص: ${checkState.ok} صحي / ${checkState.fail} ميت` });
+}
+
+// ── Router ──────────────────────────────────────
+const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, `http://localhost:${PORT}`);
+    const p = url.pathname;
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+    try {
+        if (p === "/" && req.method === "GET") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); return res.end(PAGE_APP); }
+        if (p === "/api/events" && req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
+            clients.add(res); req.on("close", () => clients.delete(res)); return;
+        }
+
+        if (p === "/api/sessions" && req.method === "GET") return json(res, 200, sessions);
+        if (p === "/api/sessions/bulk" && req.method === "POST") {
+            const body = await readJson(req);
+            const lines = (body.lines || []).map(l => l.trim()).filter(Boolean);
+            const added = [];
+            for (const line of lines) {
+                let name = "", cookie = "";
+                if (line.includes("|")) { const [n, ...r] = line.split("|"); name = n.trim(); cookie = r.join("|").trim(); }
+                else { cookie = line; name = `acc_${sessions.length + 1}`; }
+                if (!cookie.includes("=")) cookie = `sessionid=${cookie}`;
+                const item = { id: crypto.randomUUID(), name, cookie, addedAt: Date.now() };
+                sessions.push(item); added.push(item);
+            }
+            saveJSON(F_SESSIONS, sessions);
+            return json(res, 200, { added: added.length, sessions });
+        }
+        if (p === "/api/sessions" && req.method === "DELETE") { sessions = []; saveJSON(F_SESSIONS, sessions); return json(res, 200, { sessions }); }
+
+        if (p === "/api/accounts" && req.method === "GET") return json(res, 200, accounts);
+        if (p === "/api/accounts/clear" && req.method === "POST") { accounts = []; saveJSON(F_ACCOUNTS, accounts); return json(res, 200, { ok: true }); }
+        if (p === "/api/accounts/import" && req.method === "POST") {
+            let added = 0;
+            for (const acc of accounts) {
+                if (!acc.sessionid) continue;
+                if (sessions.find(s => s.cookie.includes(acc.sessionid))) continue;
+                sessions.push({ id: crypto.randomUUID(), name: acc.email, cookie: `sessionid=${acc.sessionid}`, addedAt: Date.now() });
+                added++;
+            }
+            saveJSON(F_SESSIONS, sessions);
+            return json(res, 200, { added, total: sessions.length });
+        }
+        if (p === "/api/accounts/generate" && req.method === "POST") {
+            if (genState.running) return json(res, 400, { error: "المولد يعمل" });
+            const body = await readJson(req);
+            const total = Math.min(parseInt(body.total) || 10, 500);
+            const concurrency = Math.min(parseInt(body.concurrency) || 3, 20);
+            runGenerator({ total, concurrency, useProxy: !!body.useProxy }).catch(e => emit("log", { level: "error", text: e.message }));
+            return json(res, 200, { started: true });
+        }
+        if (p === "/api/accounts/generate/stop" && req.method === "POST") { genStop = true; return json(res, 200, { ok: true }); }
+        if (p === "/api/accounts/generate/state" && req.method === "GET") return json(res, 200, genState);
+
+        if (p === "/api/proxies" && req.method === "GET") {
+            const stats = { total: proxies.length, healthy: proxies.filter(p => !p.disabled && p.ok > 0).length, dead: proxies.filter(p => p.disabled).length };
+            return json(res, 200, { proxies: proxies.slice(0, 300), stats });
+        }
+        if (p === "/api/proxies/fetch" && req.method === "POST") return json(res, 200, await fetchAllProxies());
+        if (p === "/api/proxies/check" && req.method === "POST") {
+            const body = await readJson(req);
+            checkAll(Math.min(parseInt(body.concurrency) || 50, 200)).catch(() => {});
+            return json(res, 200, { started: true });
+        }
+        if (p === "/api/proxies" && req.method === "DELETE") { proxies = []; saveJSON(F_PROXIES, proxies); return json(res, 200, { ok: true }); }
+
+        if (p === "/api/start" && req.method === "POST") {
+            if (running) return json(res, 400, { error: "يعمل" });
+            const body = await readJson(req);
+            if (!sessions.length) return json(res, 400, { error: "لا توجد حسابات — ولّد حسابات أو أضف سيزنات من الإعدادات" });
+            runEngine({
+                target: body.target, targetType: body.targetType || "video", reasonText: body.reasonText || "",
+                total: parseInt(body.total) || 1, concurrency: parseInt(body.concurrency) || 5,
+                useProxies: !!body.useProxies, turbo: !!body.turbo,
+            }).catch(e => emit("log", { level: "error", text: e.message }));
+            return json(res, 200, { ok: true });
+        }
+        if (p === "/api/stop" && req.method === "POST") { stopRequested = true; return json(res, 200, { ok: true }); }
+
+        res.writeHead(404); res.end("not found");
+    } catch (e) { json(res, 500, { error: e.message }); }
+});
+
+server.listen(PORT, () => {
+    console.log(`\n  ╔════════════════════════════════════════════╗`);
+    console.log(`  ║  Strong Report Engine v5 — No Login Needed ║`);
+    console.log(`  ╚════════════════════════════════════════════╝`);
+    console.log(`\n  → http://localhost:${PORT}\n`);
+});
+
+// ═══════════════════════════════════════════════
+const PAGE_APP = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>[K] Strong Engine</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{min-height:100%}
+body{font-family:-apple-system,"Segoe UI",Tahoma,sans-serif;background:#08080c;color:#e6e6ea;font-size:13px;display:flex;direction:rtl}
+.sidebar{width:210px;background:#0f0f16;border-left:1px solid #1e1e28;display:flex;flex-direction:column;padding:16px 10px;flex-shrink:0;position:sticky;top:0;height:100vh}
+.sidebar .logo{font-size:14px;font-weight:800;color:#ff3355;margin-bottom:18px;padding:0 8px;letter-spacing:.5px}
+.sidebar .nav{display:flex;flex-direction:column;gap:3px;flex:1}
+.sidebar .nav button{background:transparent;border:none;color:#888;padding:10px 12px;border-radius:6px;cursor:pointer;font-size:13px;text-align:right;display:flex;align-items:center;gap:10px;font-family:inherit;transition:.15s}
+.sidebar .nav button:hover{background:#1a1a24;color:#ccc}
+.sidebar .nav button.active{background:#1e1e2e;color:#fff;font-weight:600}
+.sidebar .nav button .ico{font-size:14px}
+.sidebar .bottom{border-top:1px solid #1e1e28;padding:10px 8px 0;margin-top:10px;color:#555;font-size:11px}
+.sidebar .bottom b{color:#33cc66;display:block;margin-top:2px;font-size:11px}
+.main{flex:1;padding:18px 22px;overflow-y:auto;max-height:100vh}
+.panel{display:none;max-width:1400px;margin:0 auto}
+.panel.active{display:block}
+h1{font-size:19px;margin-bottom:14px;color:#fff;font-weight:700}
+h2{font-size:14px;margin-bottom:10px;color:#fff;font-weight:600}
+.card{background:#0f0f16;border:1px solid #1e1e28;border-radius:10px;padding:16px;margin-bottom:12px}
+label{display:block;font-size:11px;color:#888;margin-bottom:5px;margin-top:9px}
+input,select,textarea{width:100%;background:#08080c;border:1px solid #262632;color:#e6e6ea;padding:9px 11px;border-radius:6px;font-size:13px;font-family:inherit;outline:none;transition:.15s}
+input:focus,select:focus,textarea:focus{border-color:#ff3355}
+textarea{font-family:monospace;resize:vertical}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.row.f{display:flex;justify-content:space-between;align-items:center;gap:10px}
+button{background:#262632;border:none;color:#e6e6ea;padding:9px 16px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:500;font-family:inherit;transition:.15s}
+button:hover:not(:disabled){background:#32323e}
+button:active:not(:disabled){transform:scale(.98)}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.primary{background:#ff3355;color:#fff}
+button.primary:hover:not(:disabled){background:#ff5566}
+button.ok{background:#143320;color:#33cc66}
+button.ok:hover:not(:disabled){background:#1a4228}
+button.danger{background:#331420;color:#ff5566}
+button.danger:hover:not(:disabled){background:#4a1e2e}
+button.ghost{background:transparent;border:1px solid #262632}
+button.ghost:hover:not(:disabled){background:#1a1a24}
+.actions{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:center}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-bottom:12px}
+.stat{text-align:center;padding:11px 8px;background:#0f0f16;border-radius:8px;border:1px solid #1e1e28}
+.stat span{display:block;font-size:21px;font-weight:700;color:#ff3355;line-height:1.2}
+.stat label{color:#666;font-size:10px;margin:4px 0 0}
+.stat.g span{color:#33cc66}.stat.r span{color:#ff3355}.stat.y span{color:#ffaa33}.stat.b span{color:#3399ff}
+.progress{height:5px;background:#1a1a24;border-radius:3px;overflow:hidden;margin-top:10px}
+.bar{height:100%;background:linear-gradient(90deg,#ff3355,#ff5566);width:0%;transition:width .3s}
+.bar.p{background:linear-gradient(90deg,#3399ff,#33cc66)}
+.hint{color:#666;font-size:11px;margin:6px 0;line-height:1.5}
+.toggle{display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin-top:10px;margin-left:16px;font-size:13px;user-select:none}
+.toggle input{width:auto;cursor:pointer}
+.list{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px;margin-top:8px;max-height:400px;overflow-y:auto;padding:2px}
+.item{display:flex;justify-content:space-between;align-items:center;padding:9px 11px;background:#08080c;border-radius:6px;border:1px solid #1a1a24;gap:8px}
+.item .n{font-weight:600;font-size:12px;color:#ddd;word-break:break-all}
+.item .p{color:#666;font-family:monospace;font-size:10px;margin-top:2px;word-break:break-all}
+.item .m{font-size:10px;color:#666;white-space:nowrap}
+.badge{display:inline-block;padding:2px 8px;border-radius:9px;font-size:10px;font-weight:600;white-space:nowrap}
+.badge.ok{background:#143320;color:#33cc66}.badge.fail{background:#331420;color:#ff5566}.badge.n{background:#1a1a24;color:#888}
+.acc-row{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;background:#08080c;border-radius:6px;border:1px solid #1a1a24;margin-bottom:5px;font-family:monospace;font-size:11px;align-items:center}
+.acc-row .em{color:#33cc66;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acc-row .pw{color:#ffaa33;flex-shrink:0}
+.acc-row .cp{color:#3399ff;cursor:pointer;text-decoration:underline;flex-shrink:0;font-size:10px}
+#accList{max-height:340px;overflow-y:auto}
+#logBox{background:#08080c;border-radius:6px;padding:10px;font-family:monospace;font-size:11px;height:calc(100vh - 220px);min-height:260px;overflow-y:auto;line-height:1.7;border:1px solid #1a1a24}
+.lg{padding:1px 0}.lg.info{color:#8899aa}.lg.ok{color:#33cc66}.lg.warn{color:#ffaa33}.lg.error{color:#ff3355}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:800px){
+  body{flex-direction:column}
+  .sidebar{width:100%;height:auto;position:static;flex-direction:column;border-left:none;border-bottom:1px solid #1e1e28;padding:10px}
+  .sidebar .logo{margin-bottom:8px;text-align:center}
+  .sidebar .nav{flex-direction:row;overflow-x:auto;gap:4px}
+  .sidebar .nav button{white-space:nowrap;padding:8px 10px;font-size:12px}
+  .sidebar .bottom{display:none}
+  .main{max-height:none;padding:14px 12px}
+  .grid-2{grid-template-columns:1fr}
+  #logBox{height:400px}
+}
+</style></head>
+<body>
+<aside class="sidebar">
+<div class="logo">[K] STRONG ENGINE</div>
+<div class="nav">
+<button class="active" data-tab="attack"><span class="ico">⚡</span> الهجوم</button>
+<button data-tab="gen"><span class="ico">👤</span> توليد الحسابات</button>
+<button data-tab="settings"><span class="ico">⚙️</span> الإعدادات</button>
+<button data-tab="logs"><span class="ico">📜</span> السجل</button>
+</div>
+<div class="bottom">الحالة<b id="statusLine">جاهز</b></div>
+</aside>
+
+<main class="main">
+
+<section class="panel active" id="p-attack">
+<h1>⚡ محرك الإبلاغ</h1>
+<div class="card">
+<label>الهدف (ID فقط)</label>
+<input id="target" placeholder="72839... (بدون @)">
+<div class="row">
+<div><label>النوع</label><select id="tType"><option value="video">فيديو</option><option value="user">حساب</option></select></div>
+<div><label>السبب</label><select id="reason"><option value="harassment">harassment</option><option value="spam">spam</option><option value="adult">adult</option><option value="violence">violence</option><option value="hate">hate</option><option value="misinformation">misinformation</option><option value="self_harm">self_harm</option></select></div>
+<div><label>العدد</label><input id="total" type="number" value="100" min="1"></div>
+<div><label>التوازي</label><input id="conc" type="number" value="10" min="1" max="100"></div>
+</div>
+<label class="toggle"><input type="checkbox" id="useProx" checked><span>استخدم البروكسي</span></label>
+<label class="toggle"><input type="checkbox" id="turbo"><span>TURBO MODE</span></label>
+<div class="actions">
+<button id="btnStart" class="primary">ابدأ الهجوم</button>
+<button id="btnStop" class="danger" disabled>أوقف</button>
+</div>
+</div>
+<div class="stats">
+<div class="stat g"><span id="sOk">0</span><label>نجاح</label></div>
+<div class="stat r"><span id="sFail">0</span><label>فشل</label></div>
+<div class="stat b"><span id="sDone">0/0</span><label>مكتمل</label></div>
+<div class="stat y"><span id="sRate">0%</span><label>نسبة</label></div>
+<div class="stat"><span id="sElap">0s</span><label>مدة</label></div>
+</div>
+<div class="progress"><div class="bar" id="barA"></div></div>
+</section>
+
+<section class="panel" id="p-gen">
+<h1>👤 توليد الحسابات</h1>
+<div class="card">
+<p class="hint">إيميل مؤقت + تسجيل تيك توك + استخراج sessionid تلقائياً. يشتغل بدون تسجيل دخول.</p>
+<div class="row">
+<div><label>عدد الحسابات</label><input id="gTotal" type="number" value="10" min="1" max="500"></div>
+<div><label>التوازي</label><input id="gConc" type="number" value="2" min="1" max="20"></div>
+</div>
+<label class="toggle"><input type="checkbox" id="gUseProx" checked><span>استخدم بروكسي</span></label>
+<div class="actions">
+<button id="btnGen" class="primary">ابدأ التوليد</button>
+<button id="btnGenStop" class="danger" disabled>أوقف</button>
+<button id="btnImport" class="ok">استيراد للسيزنات</button>
+<button id="btnClearAcc" class="ghost">حذف الكل</button>
+</div>
+</div>
+<div class="stats">
+<div class="stat g"><span id="gOk">0</span><label>نجاح</label></div>
+<div class="stat r"><span id="gFail">0</span><label>فشل</label></div>
+<div class="stat b"><span id="gDone">0/0</span><label>مكتمل</label></div>
+<div class="stat y"><span id="gRate">0%</span><label>نسبة</label></div>
+<div class="stat"><span id="gRunning">-</span><label>الحالة</label></div>
+</div>
+<div class="progress"><div class="bar p" id="barG"></div></div>
+<div class="card" style="margin-top:12px;">
+<h2>الحسابات المُنتَجة (<span id="accCount">0</span>)</h2>
+<div id="accList"></div>
+</div>
+</section>
+
+<section class="panel" id="p-settings">
+<h1>⚙️ الإعدادات</h1>
+<div class="grid-2">
+<div class="card">
+<h2>🔑 السيزنات (<span id="sessCount">0</span>)</h2>
+<label>سطر لكل حساب (الصيغة: name|sessionid)</label>
+<textarea id="sessBulk" rows="6" placeholder="acc1|abc123..."></textarea>
+<div class="actions">
+<button id="btnAddSess" class="primary">إضافة</button>
+<button id="btnClearSess" class="danger">حذف الكل</button>
+</div>
+<div class="list" id="sessList" style="margin-top:12px;"></div>
+</div>
+
+<div class="card">
+<h2>🌐 البروكسي</h2>
+<div class="row">
+<div><label>توازي الفحص</label><input id="pConc" type="number" value="50" min="1" max="200"></div>
+</div>
+<div class="actions">
+<button id="btnFetchP" class="primary">جلب مجانية</button>
+<button id="btnCheckP" class="ok">فحص</button>
+<button id="btnClearP" class="danger">حذف الكل</button>
+</div>
+<div class="stats" style="margin-top:12px;margin-bottom:8px;">
+<div class="stat b"><span id="pTotal">0</span><label>إجمالي</label></div>
+<div class="stat g"><span id="pHealthy">0</span><label>صحي</label></div>
+<div class="stat r"><span id="pDead">0</span><label>ميت</label></div>
+<div class="stat y"><span id="pDone">0/0</span><label>فحص</label></div>
+</div>
+<div class="progress"><div class="bar p" id="barP"></div></div>
+<div class="list" id="proxyList" style="margin-top:12px;max-height:260px;"></div>
+</div>
+</div>
+</section>
+
+<section class="panel" id="p-logs">
+<h1>📜 السجل</h1>
+<div class="card">
+<div class="row f" style="margin-bottom:8px;"><span></span><button id="btnClearLog" class="ghost">تفريغ</button></div>
+<div id="logBox"></div>
+</div>
+</section>
+
+</main>
+<script>
+const $ = id => document.getElementById(id);
+
+async function api(path, method="GET", body=null) {
+  const opts = { method, headers: {} };
+  if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch("/api" + path, opts);
+  return r.json();
+}
+
+document.querySelectorAll(".sidebar .nav button").forEach(t => t.onclick = () => {
+  document.querySelectorAll(".sidebar .nav button").forEach(x => x.classList.remove("active"));
+  document.querySelectorAll(".panel").forEach(x => x.classList.remove("active"));
+  t.classList.add("active");
+  $("p-" + t.dataset.tab).classList.add("active");
+});
+
+function log(level, text) {
+  const box = $("logBox"); const t = new Date().toLocaleTimeString("en-US", { hour12:false });
+  const d = document.createElement("div"); d.className = "lg " + level; d.textContent = "[" + t + "] " + text;
+  box.appendChild(d); box.scrollTop = box.scrollHeight;
+}
+$("btnClearLog").onclick = () => $("logBox").innerHTML = "";
+
+async function refreshSessions() {
+  const list = await api("/sessions") || [];
+  $("sessCount").textContent = list.length;
+  const el = $("sessList"); el.innerHTML = "";
+  list.forEach(s => {
+    const d = document.createElement("div"); d.className = "item";
+    d.innerHTML = "<div><div class='n'>" + s.name + "</div><div class='p'>" + s.cookie.slice(0,60) + "…</div></div>";
+    el.appendChild(d);
+  });
+}
+$("btnAddSess").onclick = async () => {
+  const lines = $("sessBulk").value.split("\\n").map(x=>x.trim()).filter(Boolean);
+  if (!lines.length) { log("warn", "لا يوجد سطور"); return; }
+  const r = await api("/sessions/bulk", "POST", { lines });
+  if (!r) return;
+  log("ok", "أضيف " + r.added + " سيزن");
+  $("sessBulk").value = "";
+  refreshSessions();
+};
+$("btnClearSess").onclick = async () => {
+  if (!confirm("حذف كل السيزنات؟")) return;
+  await api("/sessions", "DELETE");
+  refreshSessions();
+  log("warn", "حذف كل السيزنات");
+};
+
+async function refreshAccounts() {
+  const list = await api("/accounts") || [];
+  $("accCount").textContent = list.length;
+  const el = $("accList"); el.innerHTML = "";
+  list.slice(-200).reverse().forEach(a => {
+    const d = document.createElement("div"); d.className = "acc-row";
+    const sid = a.sessionid || "";
+    d.innerHTML = "<span class='em'>" + a.email + "</span><span class='pw'>" + a.password + "</span><span class='cp' onclick=\\"navigator.clipboard.writeText('" + sid + "')\\">copy sid</span>";
+    el.appendChild(d);
+  });
+}
+$("btnGen").onclick = async () => {
+  const r = await api("/accounts/generate", "POST", {
+    total: parseInt($("gTotal").value) || 10,
+    concurrency: parseInt($("gConc").value) || 2,
+    useProxy: $("gUseProx").checked,
+  });
+  if (r && !r.error) {
+    $("btnGen").disabled = true; $("btnGenStop").disabled = false;
+    $("gRunning").textContent = "يعمل";
+    $("statusLine").textContent = "يولّد حسابات";
+    log("info", "بدأ التوليد...");
+  } else if (r) log("error", r.error);
+};
+$("btnGenStop").onclick = async () => { await api("/accounts/generate/stop", "POST"); log("warn", "إيقاف التوليد"); };
+$("btnImport").onclick = async () => {
+  const r = await api("/accounts/import", "POST");
+  if (!r) return;
+  log("ok", "استورد " + r.added + " للسيزنات (الإجمالي " + r.total + ")");
+  refreshSessions();
+};
+$("btnClearAcc").onclick = async () => {
+  if (!confirm("حذف كل الحسابات؟")) return;
+  await api("/accounts/clear", "POST");
+  refreshAccounts();
+};
+
+async function refreshProxies() {
+  const data = await api("/proxies");
+  if (!data) return;
+  $("pTotal").textContent = data.stats.total;
+  $("pHealthy").textContent = data.stats.healthy;
+  $("pDead").textContent = data.stats.dead;
+  const el = $("proxyList"); el.innerHTML = "";
+  data.proxies.slice(0, 100).forEach(p => {
+    const d = document.createElement("div"); d.className = "item";
+    let b = p.disabled ? "<span class='badge fail'>ميت</span>" : (p.ok > 0 ? "<span class='badge ok'>" + (p.latency||"") + "ms</span>" : "<span class='badge n'>جديد</span>");
+    d.innerHTML = "<div><div class='n'>" + p.url + "</div><div class='m'>✓" + (p.ok||0) + " ✗" + (p.fail||0) + "</div></div>" + b;
+    el.appendChild(d);
+  });
+}
+$("btnFetchP").onclick = async () => {
+  $("btnFetchP").disabled = true; $("btnFetchP").textContent = "جلب...";
+  const r = await api("/proxies/fetch", "POST");
+  if (r) log("ok", "أضيف " + r.added + " بروكسي");
+  await refreshProxies();
+  $("btnFetchP").disabled = false; $("btnFetchP").textContent = "جلب مجانية";
+};
+$("btnCheckP").onclick = async () => {
+  $("btnCheckP").disabled = true;
+  $("statusLine").textContent = "يفحص بروكسي";
+  await api("/proxies/check", "POST", { concurrency: parseInt($("pConc").value) || 50 });
+  log("info", "بدأ فحص البروكسي");
+};
+$("btnClearP").onclick = async () => {
+  if (!confirm("حذف كل البروكسي؟")) return;
+  await api("/proxies", "DELETE");
+  refreshProxies();
+};
+
+$("btnStart").onclick = async () => {
+  const target = $("target").value.trim();
+  if (!target) { log("error", "أدخل هدف"); return; }
+  const r = await api("/start", "POST", {
+    target, targetType: $("tType").value, reasonText: $("reason").value,
+    total: parseInt($("total").value) || 100, concurrency: parseInt($("conc").value) || 10,
+    useProxies: $("useProx").checked, turbo: $("turbo").checked,
+  });
+  if (r && !r.error) {
+    $("btnStart").disabled = true; $("btnStop").disabled = false;
+    $("sOk").textContent = "0"; $("sFail").textContent = "0";
+    $("sDone").textContent = "0/" + $("total").value;
+    $("sRate").textContent = "0%"; $("sElap").textContent = "0s"; $("barA").style.width = "0%";
+    $("statusLine").textContent = "هجوم شغال";
+    log("info", "بدأ الهجوم...");
+  } else if (r) log("error", r.error);
+};
+$("btnStop").onclick = async () => { await api("/stop", "POST"); log("warn", "طلب إيقاف"); };
+
+const es = new EventSource("/api/events");
+es.onmessage = async e => {
+  const m = JSON.parse(e.data);
+  if (m.type === "progress") {
+    $("sOk").textContent = m.ok; $("sFail").textContent = m.fail;
+    $("sDone").textContent = m.completed + "/" + m.total;
+    $("sRate").textContent = (m.completed ? ((m.ok/m.completed)*100).toFixed(1) : "0.0") + "%";
+    $("sElap").textContent = (m.elapsed/1000).toFixed(1) + "s";
+    $("barA").style.width = (m.completed/m.total*100) + "%";
+  } else if (m.type === "log") {
+    log(m.level, m.text);
+  } else if (m.type === "done") {
+    $("btnStart").disabled = false; $("btnStop").disabled = true;
+    $("statusLine").textContent = "جاهز";
+  } else if (m.type === "gen") {
+    $("gOk").textContent = m.ok; $("gFail").textContent = m.fail;
+    $("gDone").textContent = m.done + "/" + m.total;
+    $("gRate").textContent = (m.done ? ((m.ok/m.done)*100).toFixed(1) : "0.0") + "%";
+    $("barG").style.width = (m.total ? (m.done/m.total*100) : 0) + "%";
+    if (m.finished) {
+      $("btnGen").disabled = false; $("btnGenStop").disabled = true;
+      $("gRunning").textContent = "متوقف";
+      $("statusLine").textContent = "جاهز";
+      refreshAccounts();
+    }
+  } else if (m.type === "account") {
+    refreshAccounts();
+  } else if (m.type === "proxycheck") {
+    $("pDone").textContent = m.done + "/" + m.total;
+    $("barP").style.width = m.total ? (m.done/m.total*100) + "%" : "0%";
+    if (m.finished) {
+      $("btnCheckP").disabled = false;
+      $("statusLine").textContent = "جاهز";
+      refreshProxies();
+    }
+  }
+};
+
+refreshSessions();
+refreshAccounts();
+refreshProxies();
+api("/accounts/generate/state").then(s => { if (s && s.running) { $("btnGen").disabled = true; $("btnGenStop").disabled = false; $("gRunning").textContent = "يعمل"; } });
+log("info", "[K] جاهز — بدون تسجيل دخول");
+</script>
+</body></html>`;
